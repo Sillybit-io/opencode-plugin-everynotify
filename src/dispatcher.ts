@@ -57,6 +57,7 @@ interface ServiceDescriptor {
 interface Dispatcher {
   dispatch: (payload: NotificationPayload) => Promise<void>;
   flush: () => Promise<void>;
+  cancelPending: () => void;
 }
 
 /**
@@ -128,7 +129,7 @@ export function createDispatcher(
     { timer: ReturnType<typeof setTimeout>; payload: NotificationPayload }
   >();
 
-  // 500ms dedup prevents permission dual-hook regression (permission.updated + permission.ask)
+  // Preserve the 500ms dedup for immediate events.
   const lastImmediateTime = new Map<EventType, number>();
 
   async function sendToServices(payload: NotificationPayload): Promise<void> {
@@ -194,19 +195,16 @@ export function createDispatcher(
 
   async function flush(): Promise<void> {
     const entries = Array.from(pendingTimers.values());
-    pendingTimers.clear();
-
-    for (const entry of entries) {
-      clearTimeout(entry.timer);
-    }
-
-    if (entries.length === 0) {
-      return;
-    }
+    cancelPending();
 
     const flushPromises = entries.map((entry) => sendToServices(entry.payload));
     await Promise.allSettled(flushPromises);
   }
 
-  return { dispatch, flush };
+  function cancelPending(): void {
+    for (const { timer } of pendingTimers.values()) clearTimeout(timer);
+    pendingTimers.clear();
+  }
+
+  return { dispatch, flush, cancelPending };
 }

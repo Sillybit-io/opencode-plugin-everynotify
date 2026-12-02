@@ -17,7 +17,7 @@ No linter or formatter is configured. No CI pipeline to worry about beyond typec
 
 ```
 src/
-├── index.ts        — Plugin entry point: event, permission.ask, tool.execute.before hooks
+├── index.ts        — OpenCode v2 plugin setup, event subscription, and cleanup
 ├── types.ts        — All shared types (config interfaces, payload, ServiceSendFunction)
 ├── config.ts       — Config loading (defaults ← global ← project), validation
 ├── dispatcher.ts   — Dispatch engine: delay-and-replace queue, timeouts, parallel sends
@@ -57,7 +57,7 @@ src/
 **Type Safety**:
 
 - Explicit return types on all exported functions.
-- `any` only for opencode SDK boundaries where types have high variance (e.g., `event.properties`, `msg.parts`). Never use `as any` to suppress errors in application code.
+- Use the typed OpenCode event and session payloads. Never use `as any` to suppress errors in application code.
 - Never use `@ts-ignore` or `@ts-expect-error`.
 
 **Dependencies**: Zero runtime dependencies. Use native `fetch()` for HTTP. Use `fs`, `path`, `os` from Node.js stdlib.
@@ -89,7 +89,7 @@ src/
 
 ### Error Handling
 
-- **NEVER** throw from plugin hooks (`event`, `permission.ask`, `tool.execute.before`). Catch, log via `logger.error()`, continue.
+- Catch and log event-handler failures via `logger.error()` so subsequent events can still be processed.
 - **NEVER** use `Promise.all()` for multi-service dispatch. Always `Promise.allSettled()` — one service failing must not block others.
 - Use `logger.error()` / `logger.warn()` for file-based logging (not `console.error`, except in logger.ts itself as a last resort).
 - 5-second timeout per service call via `AbortController`.
@@ -97,8 +97,9 @@ src/
 ### Dispatching
 
 - Delay-and-replace queue (default 120s): delayed events (`complete`, `subagent_complete`, `question`) are held; if a new event of the same type arrives, the old one is replaced and the timer resets.
-- Immediate events (`error`, `permission`) bypass delay, with 500ms dedup to prevent dual-hook duplicates.
+- Immediate events (`error`, `permission`) bypass delay, with 500ms dedup when the delay queue is enabled.
 - `flush()` sends all pending delayed events immediately — used by the `beforeExit` handler to reduce message loss on process exit.
+- Plugin cleanup aborts the event subscription and cancels queued notifications.
 - `delay: 0` disables the queue entirely (all events send immediately).
 
 ## Testing
@@ -123,4 +124,4 @@ src/
 - Success and error paths for every service.
 - Dispatcher: delay queue, flush, replacement, immediate bypass, dedup, error isolation, timeouts.
 - Config: merging precedence, validation warnings, disabled service handling.
-- Integration: full hook → dispatch → service call flow with mocked SDK client.
+- Integration: v2 event stream through dispatch to service calls, with a mocked plugin context.

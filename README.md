@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/@sillybit/opencode-plugin-everynotify.svg)](https://www.npmjs.com/package/@sillybit/opencode-plugin-everynotify)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-EveryNotify is a lightweight, zero-dependency notification plugin for [opencode](https://github.com/opencode-ai/plugin) designed to keep you informed about your AI-driven development sessions. It dispatches notifications to multiple services simultaneously, ensuring you stay updated on task progress, errors, and interaction requests, even when you're not actively monitoring your terminal.
+EveryNotify is a lightweight, zero-dependency notification plugin for [OpenCode](https://opencode.ai/) designed to keep you informed about your AI-driven development sessions. It dispatches notifications to multiple services simultaneously, ensuring you stay updated on task progress, errors, and interaction requests, even when you're not actively monitoring your terminal.
 
 ## Overview
 
@@ -19,8 +19,8 @@ In long-running development tasks or deep research sessions, it's common to swit
 ## Features
 
 - ✅ **4 Notification Services**: Native support for Pushover, Telegram, Slack, and Discord.
-- ✅ **Automatic Event Detection**: Notifies on session completion, idle states, errors, and questions.
-- ✅ **Rich Session Meta**: Notifications include the project name, session ID, and total elapsed time.
+- ✅ **Automatic Event Detection**: Notifies on session and subagent completion, execution failures, permission prompts, and questions.
+- ✅ **Session Details**: Notifications include the project name and elapsed time when available.
 - ✅ **Intelligent Delay-and-Replace**: Holds notifications for a configurable delay (default: 120s), replacing duplicates with the latest. Only the final notification sends after activity settles.
 - ✅ **Fault Tolerance**: Isolated service calls ensure that a failure in one provider doesn't block others.
 - ✅ **Zero Runtime Dependencies**: Built entirely on standard Node.js APIs and native `fetch()`.
@@ -31,48 +31,26 @@ In long-running development tasks or deep research sessions, it's common to swit
 
 ## Installation
 
-Install EveryNotify into your opencode environment using npm:
+This source tree targets OpenCode **2.4.3**. The published EveryNotify `0.5.0` still uses the OpenCode v1 plugin API. On OpenCode v1, pin it in `opencode.json`:
 
-```bash
-npm install @sillybit/opencode-plugin-everynotify
+```json
+{
+  "plugin": ["@sillybit/opencode-plugin-everynotify@0.5.0"]
+}
 ```
 
 ## Using with opencode
 
-opencode does not auto-load npm packages; you must **register the plugin** in your opencode config so it is loaded at startup.
-
-### Option 1: Register via config (recommended)
-
-Add EveryNotify to the `plugin` array in your opencode config. opencode will install and load it automatically (using Bun) when you run opencode.
-
-**Global config** (all projects): edit `~/.config/opencode/opencode.json`:
+To use the v2 port before it is published, run `bun install` and `bun run build` from this checkout. Add the checkout directory to `plugins` in `~/.config/opencode/opencode.json` (all projects) or your project's `opencode.json`:
 
 ```json
 {
-  "plugin": ["@sillybit/opencode-plugin-everynotify"]
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["/absolute/path/to/opencode-plugin-everynotify"]
 }
 ```
 
-**Project config** (single project): add or edit `opencode.json` in your project root:
-
-```json
-{
-  "plugin": ["@sillybit/opencode-plugin-everynotify"]
-}
-```
-
-You can list multiple plugins in the same array, e.g. `["@sillybit/opencode-plugin-everynotify", "opencode-wakatime"]`.
-
-### Option 2: Local plugin directory
-
-Alternatively, place the plugin in opencode’s plugin directory so it is loaded as a local plugin:
-
-- **Project-only**: `.opencode/plugins/` (e.g. symlink or copy from `node_modules/@sillybit/opencode-plugin-everynotify`)
-- **All projects**: `~/.config/opencode/plugins/`
-
-Files in these directories are loaded automatically; no `plugin` entry in opencode config is required for them.
-
-After the plugin is loaded, configure your notification services (see [Configuration](#configuration)) and optionally add a `.everynotify.json` for per-project overrides.
+Remove any v1 EveryNotify entry when switching to v2. Your existing [`.everynotify.json` settings](#configuration) still work. Restart OpenCode after changing those settings so the plugin reads them again.
 
 ## Configuration
 
@@ -132,11 +110,11 @@ You can control which events trigger notifications by adding an `events` block t
 
 | Event               | Description                                                                |
 | ------------------- | -------------------------------------------------------------------------- |
-| `complete`          | The main opencode session has finished its task and is now idle.           |
-| `subagent_complete` | A subagent has completed its specific assigned task.                       |
-| `error`             | A fatal error or crash occurred during the session.                        |
+| `complete`          | The main OpenCode session finished successfully. Turning this off also disables subagent completion notifications. |
+| `subagent_complete` | A child session finished successfully.                                     |
+| `error`             | A session execution failed.                                                |
 | `permission`        | opencode is waiting for you to grant permission for a tool or file access. |
-| `question`          | The `question` tool was used to ask you for clarification.                 |
+| `question`          | The built-in `question` tool opened a prompt for your input.                 |
 
 ### Message Truncation
 
@@ -207,7 +185,7 @@ This feature prevents notification floods when opencode sends multiple messages 
 
 **Known Limitation:**
 
-If the opencode process exits (terminal closed, crash, etc.) while notifications are pending, they will not be sent. This is an acknowledged tradeoff — the delay feature prioritizes reducing noise over delivery guarantees. A future version may add process exit flushing when opencode provides a shutdown hook.
+Unloading or reloading the plugin cancels queued notifications. Delivery at process exit is best effort; a forced exit or crash can drop pending messages.
 
 ### Rich Message Content
 
@@ -264,7 +242,7 @@ EveryNotify includes an optional file-based logging system to help you troublesh
 
 EveryNotify is a "fire-and-forget" plugin. Once you have [registered it with opencode](#using-with-opencode) and [configured](#configuration) at least one service with `"enabled": true`, it runs automatically. opencode loads the plugin at startup; EveryNotify then listens for events and sends notifications in the background with no further action needed.
 
-When an event is triggered, EveryNotify builds a rich message containing the event type, project name, the actual assistant response, and the total elapsed time.
+Notifications include the event type, project name, and, when available, assistant text and elapsed time.
 
 Example:
 `[complete] my-project: I've finished the refactor. (elapsed: 12m 30s)`
@@ -279,15 +257,6 @@ Notifications are dispatched to all services marked as `"enabled": true`.
 | **Telegram** | Bot Token, Chat ID  | Instant messaging & groups      | [Telegram Bots](https://core.telegram.org/bots)                           |
 | **Slack**    | Webhook URL         | Team collaboration & logging    | [Slack Webhooks](https://api.slack.com/messaging/webhooks)                |
 | **Discord**  | Webhook URL         | Community & server-based alerts | [Discord Webhooks](https://discord.com/developers/docs/resources/webhook) |
-
-## Event Types
-
-The plugin monitors several key lifecycle hooks within opencode:
-
-- **`complete`**: Dispatched when a task is finished and the session becomes idle. Also triggers when a subagent completes its assigned task.
-- **`error`**: Dispatched if the session crashes or encounters a fatal execution error. Includes the error message in the notification.
-- **`permission`**: Dispatched when opencode pauses to ask for tool execution permissions or file access.
-- **`question`**: Dispatched when opencode uses the `question` tool to seek clarification from the user.
 
 ## Advanced Features
 
@@ -307,11 +276,11 @@ See [Message Truncation](#message-truncation) under Configuration Options for de
 
 ### Session Enrichment
 
-EveryNotify automatically calculates the time elapsed since the first user message in a session. This duration is included in the notification text to give you context on how long the task took to complete.
+EveryNotify measures elapsed time from the first user message still in OpenCode's active session context. After compaction, that may be later than the start of the session.
 
 ### Project Overrides
 
-If you are working on a sensitive or client-specific project, you can place a `.everynotify.json` file in the project's `.opencode/` directory to send notifications to a specific Slack channel or Telegram group, bypassing your global configuration.
+EveryNotify uses the settings for the session's project directory. Project settings merge with global settings, so explicitly disable any globally enabled service that should not receive notifications from that project.
 
 ## Development
 

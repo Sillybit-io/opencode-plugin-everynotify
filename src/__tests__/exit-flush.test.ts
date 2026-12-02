@@ -1,8 +1,7 @@
 /**
  * Tests for process exit flush behavior
  *
- * Verifies that the plugin registers a beforeExit handler
- * and that the flush guard prevents double-flush.
+ * Covers listener cleanup and delivery of queued notifications on flush.
  */
 
 import {
@@ -75,99 +74,20 @@ describe("Process Exit Flush", () => {
     mockPushoverSend.mockClear();
   });
 
-  test("plugin registers a beforeExit listener", async () => {
-    const registeredHandlers: Array<{ event: string; handler: Function }> = [];
-    const processOnSpy = spyOn(process, "on").mockImplementation(
-      (event: string, handler: any) => {
-        registeredHandlers.push({ event, handler });
-        return process;
-      },
-    );
+  test("plugin removes its beforeExit listener on unload", async () => {
+    const { default: EverynotifyPlugin } = await import("../index");
+    const listenerCount = process.listenerCount("beforeExit");
+    const cleanup = await EverynotifyPlugin.setup({
+      location: { directory: tempDir },
+      event: { subscribe: async function* () {} },
+    } as Parameters<typeof EverynotifyPlugin.setup>[0]);
 
     try {
-      mock.module("../logger", () => ({
-        createLogger: mock(() => ({
-          error: mock(() => {}),
-          warn: mock(() => {}),
-        })),
-        getLogFilePath: mock(() => "/tmp/test.log"),
-      }));
-
-      const { default: EverynotifyPlugin } = await import("../index");
-
-      const mockInput = {
-        client: {
-          session: {
-            get: mock(() =>
-              Promise.resolve({ data: { id: "s", parentID: null } }),
-            ),
-            messages: mock(() => Promise.resolve({ data: [] })),
-          },
-        },
-        directory: tempDir,
-      };
-
-      await EverynotifyPlugin(mockInput as any);
-
-      const beforeExitHandlers = registeredHandlers.filter(
-        (h) => h.event === "beforeExit",
-      );
-      expect(beforeExitHandlers.length).toBeGreaterThanOrEqual(1);
+      expect(process.listenerCount("beforeExit")).toBe(listenerCount + 1);
     } finally {
-      processOnSpy.mockRestore();
+      await cleanup?.();
     }
-  });
-
-  test("flush guard prevents double execution", async () => {
-    const { createDispatcher } = await import("../dispatcher");
-
-    const mockLogger = { error: mock(() => {}), warn: mock(() => {}) };
-    const config = {
-      pushover: {
-        enabled: true,
-        token: "test-token",
-        userKey: "test-user",
-        priority: 0,
-      },
-      telegram: { enabled: false, botToken: "", chatId: "" },
-      slack: { enabled: false, webhookUrl: "" },
-      discord: { enabled: false, webhookUrl: "" },
-      log: { enabled: false },
-      events: {
-        complete: true,
-        subagent_complete: true,
-        error: true,
-        permission: true,
-        question: true,
-      },
-      truncateFrom: "end" as const,
-      delay: 300,
-    };
-
-    const { dispatch, flush } = createDispatcher(config, mockLogger);
-
-    await dispatch({
-      eventType: "complete",
-      title: "test",
-      message: "test flush",
-      projectName: "test",
-      timestamp: Date.now(),
-      sessionID: "test",
-      elapsedSeconds: 10,
-    });
-
-    let flushed = false;
-    async function onBeforeExit(): Promise<void> {
-      if (flushed) return;
-      flushed = true;
-      await flush();
-    }
-
-    await onBeforeExit();
-    expect(mockPushoverSend).toHaveBeenCalledTimes(1);
-
-    await onBeforeExit();
-    expect(mockPushoverSend).toHaveBeenCalledTimes(1);
+    expect(process.listenerCount("beforeExit")).toBe(listenerCount);
   });
 
   test("flush sends pending delayed events that would otherwise be lost", async () => {
