@@ -307,6 +307,18 @@ describe("dispatcher", () => {
     expect(mockPushoverSend).toHaveBeenCalledTimes(1);
   }, 5000);
 
+  test("cancelPending() drops delayed events without sending", async () => {
+    const config = createTestConfig({ pushover: true }, { delay: 1 });
+    const dispatcher = createDispatcher(config, mockLogger);
+
+    await dispatcher.dispatch(createTestPayload("question"));
+    dispatcher.cancelPending();
+    await dispatcher.flush();
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+
+    expect(mockPushoverSend).not.toHaveBeenCalled();
+  }, 5000);
+
   test("no services + delay: delayed event fires without crash", async () => {
     const config = createTestConfig({}, { delay: 1 });
     const dispatcher = createDispatcher(config, mockLogger);

@@ -2,9 +2,8 @@
  * Integration Tests for EveryNotify Plugin
  *
  * Tests the full plugin lifecycle:
- * - Plugin initialization with mocked PluginInput
- * - All 3 hooks (event, permission.ask, tool.execute.before)
- * - Session enrichment (client.session.get/messages)
+ * - Plugin initialization with a mocked v2 context and event stream
+ * - Session enrichment (session.get/context)
  * - Event type detection and dispatch
  * - Error handling (unknown events, disabled services)
  */
@@ -122,75 +121,77 @@ describe("EverynotifyPlugin Integration", () => {
     mockDiscordSend.mockClear();
   });
 
-  /**
-   * Helper to create mock PluginInput
-   */
-  function createMockPluginInput(
-    options: {
-      parentID?: string | null;
-      messages?: any[];
-    } = {},
-  ) {
-    return {
-      client: {
-        session: {
-          get: mock(() =>
-            Promise.resolve({
-              data: {
-                id: "test-session-id",
-                parentID: options.parentID ?? null,
-              },
-              error: undefined,
-            }),
-          ),
-          messages: mock(() =>
-            Promise.resolve({
-              data: (options.messages ?? []).map((msg: any) => ({
-                info: {
-                  role: msg.role,
-                  time: { created: msg.timestamp || Date.now() },
-                },
-                parts: [],
-              })),
-              error: undefined,
-            }),
-          ),
-        },
+  function createMockPluginInput(options: {
+    directory?: string;
+    sessionDirectory?: string;
+    parentID?: string;
+    messages?: { type: string; time: { created: number }; content?: { type: string; text: string }[] }[];
+  } = {}) {
+    const location = { directory: options.directory ?? tempDir };
+    let events: unknown[] = [];
+    let drained: () => void;
+    const input = {
+      location,
+      event: {
+        subscribe: mock(async function* (_options: { signal: AbortSignal }) {
+          yield* events;
+          drained();
+        }),
       },
-      directory: tempDir,
+      session: {
+        get: mock(async () => ({
+          location: { directory: options.sessionDirectory ?? location.directory },
+          parentID: options.parentID,
+        })),
+        context: mock(async () => options.messages ?? []),
+      },
+    };
+
+    return {
+      ...input,
+      async emit(...batch: unknown[]) {
+        events = batch;
+        const done = new Promise<void>((resolve) => { drained = resolve; });
+        const cleanup = await EverynotifyPlugin.setup(input);
+        try {
+          await done;
+        } finally {
+          await cleanup();
+        }
+        expect(input.event.subscribe.mock.calls[0][0].signal.aborted).toBe(true);
+      },
     };
   }
 
-  test("plugin returns hooks object with correct shape", async () => {
+  test("plugin subscribes to the four v2 event types", async () => {
     const mockInput = createMockPluginInput();
-
-    const hooks = await EverynotifyPlugin(mockInput);
-
-    expect(hooks).toHaveProperty("event");
-    expect(typeof hooks.event).toBe("function");
-    expect(typeof hooks["permission.ask"]).toBe("function");
-    expect(typeof hooks["tool.execute.before"]).toBe("function");
+    await mockInput.emit();
+    expect(mockInput.event.subscribe).toHaveBeenCalledWith({
+      types: ["session.execution.succeeded", "session.execution.failed", "permission.asked", "form.created"],
+      signal: expect.any(AbortSignal),
+    });
   });
 
-  test("event hook: session.idle → dispatch 'complete' event", async () => {
+  test("session.execution.succeeded dispatches completion with the last assistant text", async () => {
     const mockInput = createMockPluginInput({
       messages: [
-        { role: "user", timestamp: Date.now() - 60000 }, // 1 minute ago
+        { type: "user", time: { created: Date.now() - 60000 } },
+        {
+          type: "assistant",
+          time: { created: Date.now() },
+          content: [
+            { type: "text", text: "Earlier text" },
+            { type: "text", text: " Finished. " },
+            { type: "reasoning", text: "Not sent" },
+          ],
+        },
       ],
     });
 
-    const hooks = await EverynotifyPlugin(mockInput);
-
-    // Simulate session.idle event
-    await hooks.event({
-      event: {
-        type: "session.idle",
-        properties: { sessionID: "test-session-123" },
-      },
+    await mockInput.emit({
+      type: "session.execution.succeeded",
+      data: { sessionID: "test-session-123" },
     });
-
-    // Wait for async dispatch
-    await new Promise((resolve) => setTimeout(resolve, 100));
 
     // Verify all services were called
     expect(mockPushoverSend).toHaveBeenCalledTimes(1);
@@ -202,32 +203,21 @@ describe("EverynotifyPlugin Integration", () => {
     const payload = mockPushoverSend.mock.calls[0][1] as NotificationPayload;
     expect(payload.eventType).toBe("complete");
     expect(payload.title).toContain("[complete]");
-    expect(payload.message).toContain("elapsed:");
+    expect(payload.message).toMatch(/^Finished\. \(elapsed:/);
     expect(payload.projectName).toBeTruthy();
     expect(payload.sessionID).toBe("test-session-123");
     expect(payload.elapsedSeconds).toBeGreaterThan(0);
   });
 
-  test("event hook: session.idle with subagent → dispatch 'subagent_complete' event", async () => {
+  test("a successful child session dispatches subagent completion", async () => {
     const mockInput = createMockPluginInput({
-      parentID: "parent-session-id", // Subagent has parentID
-      messages: [
-        { role: "user", timestamp: Date.now() - 30000 }, // 30 seconds ago
-      ],
+      parentID: "parent-session-id",
     });
 
-    const hooks = await EverynotifyPlugin(mockInput);
-
-    // Simulate session.idle event
-    await hooks.event({
-      event: {
-        type: "session.idle",
-        properties: { sessionID: "subagent-session-123" },
-      },
+    await mockInput.emit({
+      type: "session.execution.succeeded",
+      data: { sessionID: "subagent-session-123" },
     });
-
-    // Wait for async dispatch
-    await new Promise((resolve) => setTimeout(resolve, 100));
 
     // Verify dispatch occurred
     expect(mockPushoverSend).toHaveBeenCalledTimes(1);
@@ -238,27 +228,16 @@ describe("EverynotifyPlugin Integration", () => {
     expect(payload.title).toContain("[subagent_complete]");
   });
 
-  test("event hook: session.error → dispatch 'error' event with error message", async () => {
+  test("session.execution.failed dispatches an error with the failure message", async () => {
     const mockInput = createMockPluginInput();
 
-    const hooks = await EverynotifyPlugin(mockInput);
-
-    // Simulate session.error event
-    await hooks.event({
-      event: {
-        type: "session.error",
-        properties: {
-          sessionID: "test-session-456",
-          error: {
-            name: "UnknownError",
-            data: { message: "Unhandled exception in task" },
-          },
-        },
+    await mockInput.emit({
+      type: "session.execution.failed",
+      data: {
+        sessionID: "test-session-456",
+        error: { type: "UnknownError", message: "Unhandled exception in task" },
       },
     });
-
-    // Wait for async dispatch
-    await new Promise((resolve) => setTimeout(resolve, 100));
 
     // Verify dispatch occurred
     expect(mockPushoverSend).toHaveBeenCalledTimes(1);
@@ -270,22 +249,14 @@ describe("EverynotifyPlugin Integration", () => {
     expect(payload.message).toContain("Unhandled exception in task");
   });
 
-  test("event hook: permission.updated → dispatch 'permission' event", async () => {
+  test("permission.asked dispatches exactly one permission notification", async () => {
     const mockInput = createMockPluginInput();
 
-    const hooks = await EverynotifyPlugin(mockInput);
-
-    // Simulate permission.updated event
-    await hooks.event({
-      event: {
-        type: "permission.updated",
-        properties: { sessionID: "test-session-789" },
-      },
+    await mockInput.emit({
+      type: "permission.asked",
+      data: { id: "per_test", sessionID: "test-session-789", action: "edit", resources: [] },
     });
 
-    // Wait for async dispatch
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
     // Verify dispatch occurred
     expect(mockPushoverSend).toHaveBeenCalledTimes(1);
 
@@ -295,40 +266,31 @@ describe("EverynotifyPlugin Integration", () => {
     expect(payload.title).toContain("[permission]");
   });
 
-  test("permission.ask hook → dispatch 'permission' event", async () => {
-    const mockInput = createMockPluginInput();
+  test("form.created dispatches the built-in question text instead of assistant text", async () => {
+    const mockInput = createMockPluginInput({
+      messages: [{
+        type: "assistant",
+        time: { created: Date.now() },
+        content: [{ type: "text", text: "Earlier assistant response" }],
+      }],
+    });
 
-    const hooks = await EverynotifyPlugin(mockInput);
-
-    // Call permission.ask hook
-    await hooks["permission.ask"]({}, { status: "ask" });
-
-    // Wait for async dispatch
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    // Verify dispatch occurred
-    expect(mockPushoverSend).toHaveBeenCalledTimes(1);
-
-    // Verify payload
-    const payload = mockPushoverSend.mock.calls[0][1] as NotificationPayload;
-    expect(payload.eventType).toBe("permission");
-    expect(payload.title).toContain("[permission]");
-    expect(payload.sessionID).toBeNull(); // permission.ask hook has no sessionID
-  });
-
-  test("tool.execute.before hook: tool='question' → dispatch 'question' event", async () => {
-    const mockInput = createMockPluginInput();
-
-    const hooks = await EverynotifyPlugin(mockInput);
-
-    // Call tool.execute.before hook with question tool
-    await hooks["tool.execute.before"](
-      { tool: "question", sessionID: "test", callID: "test" },
-      { args: {} },
+    await mockInput.emit(
+      { type: "form.created", data: { form: { sessionID: "other-form" } } },
+      {
+        type: "form.created",
+        data: {
+          form: {
+            sessionID: "question-session",
+            metadata: { kind: "question" },
+            fields: [
+              { title: "Choice", description: "Do you prefer A or B?" },
+              { title: "Timing", description: "When should we start?" },
+            ],
+          },
+        },
+      },
     );
-
-    // Wait for async dispatch
-    await new Promise((resolve) => setTimeout(resolve, 100));
 
     // Verify dispatch occurred
     expect(mockPushoverSend).toHaveBeenCalledTimes(1);
@@ -337,42 +299,25 @@ describe("EverynotifyPlugin Integration", () => {
     const payload = mockPushoverSend.mock.calls[0][1] as NotificationPayload;
     expect(payload.eventType).toBe("question");
     expect(payload.title).toContain("[question]");
+    expect(payload.message).toBe("Do you prefer A or B?\nWhen should we start?");
+    expect(payload.sessionID).toBe("question-session");
   });
 
-  test("tool.execute.before hook: tool='other' → no dispatch", async () => {
-    const mockInput = createMockPluginInput();
-
-    const hooks = await EverynotifyPlugin(mockInput);
-
-    // Call tool.execute.before hook with non-question tool
-    await hooks["tool.execute.before"](
-      { tool: "bash", sessionID: "test", callID: "test" },
-      { args: {} },
+  test("events from another location never reach the project's destinations", async () => {
+    const mockInput = createMockPluginInput({ sessionDirectory: `${tempDir}-other` });
+    const event = { type: "session.execution.succeeded", data: { sessionID: "other-session" } };
+    await mockInput.emit(
+      { ...event, location: { directory: `${tempDir}-other` } },
+      event,
     );
-
-    // Wait for async dispatch
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    // Verify NO dispatch occurred
-    expect(mockPushoverSend).toHaveBeenCalledTimes(0);
-    expect(mockTelegramSend).toHaveBeenCalledTimes(0);
-    expect(mockSlackSend).toHaveBeenCalledTimes(0);
-    expect(mockDiscordSend).toHaveBeenCalledTimes(0);
+    expect(mockInput.session.get).toHaveBeenCalledTimes(1);
+    expect(mockInput.session.context).not.toHaveBeenCalled();
+    expect(mockPushoverSend).not.toHaveBeenCalled();
   });
 
-  test("event hook: unknown event type → no dispatch, no error", async () => {
+  test("unknown and interrupted events do not dispatch", async () => {
     const mockInput = createMockPluginInput();
-
-    const hooks = await EverynotifyPlugin(mockInput);
-
-    await hooks.event({
-      event: {
-        type: "unknown.event.type",
-        properties: { sessionID: "test-session-999" },
-      },
-    });
-
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await mockInput.emit({ type: "unknown.event.type" }, { type: "session.execution.interrupted" });
 
     expect(mockPushoverSend).toHaveBeenCalledTimes(0);
     expect(mockTelegramSend).toHaveBeenCalledTimes(0);
@@ -399,23 +344,11 @@ describe("EverynotifyPlugin Integration", () => {
       JSON.stringify(disabledConfig),
     );
 
-    const mockInput = createMockPluginInput();
-    mockInput.directory = disabledTempDir;
-
-    const hooks = await EverynotifyPlugin(mockInput);
-
-    expect(hooks).toHaveProperty("event");
-    expect(typeof hooks["permission.ask"]).toBe("function");
-    expect(typeof hooks["tool.execute.before"]).toBe("function");
-
-    await hooks.event({
-      event: {
-        type: "session.idle",
-        properties: { sessionID: "test-session-000" },
-      },
+    const mockInput = createMockPluginInput({ directory: disabledTempDir });
+    await mockInput.emit({
+      type: "session.execution.succeeded",
+      data: { sessionID: "test-session-000" },
     });
-
-    await new Promise((resolve) => setTimeout(resolve, 100));
 
     expect(mockPushoverSend).toHaveBeenCalledTimes(0);
     expect(mockTelegramSend).toHaveBeenCalledTimes(0);
@@ -425,27 +358,14 @@ describe("EverynotifyPlugin Integration", () => {
     fs.rmSync(disabledTempDir, { recursive: true, force: true });
   });
 
-  test("SDK calls fail → graceful fallback to null, dispatch still succeeds", async () => {
-    const mockInput = {
-      client: {
-        session: {
-          get: mock(() => Promise.reject(new Error("SDK error"))),
-          messages: mock(() => Promise.reject(new Error("SDK error"))),
-        },
-      },
-      directory: tempDir,
+  test("an SDK failure falls back only when event location is known", async () => {
+    const mockInput = createMockPluginInput();
+    mockInput.session.get.mockRejectedValue(new Error("SDK error"));
+    const event = {
+      type: "session.execution.succeeded",
+      data: { sessionID: "test-session-sdk-fail" },
     };
-
-    const hooks = await EverynotifyPlugin(mockInput);
-
-    await hooks.event({
-      event: {
-        type: "session.idle",
-        properties: { sessionID: "test-session-sdk-fail" },
-      },
-    });
-
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await mockInput.emit(event, { ...event, location: mockInput.location });
 
     expect(mockPushoverSend).toHaveBeenCalledTimes(1);
 
@@ -459,25 +379,17 @@ describe("EverynotifyPlugin Integration", () => {
     const startTime = Date.now() - 120000; // 2 minutes ago
     const mockInput = createMockPluginInput({
       messages: [
-        { role: "system", timestamp: startTime - 10000 }, // System message before user
-        { role: "user", timestamp: startTime }, // First user message
-        { role: "assistant", timestamp: startTime + 5000 },
-        { role: "user", timestamp: startTime + 10000 }, // Second user message
+        { type: "system", time: { created: startTime - 10000 } },
+        { type: "user", time: { created: startTime } },
+        { type: "assistant", time: { created: startTime + 5000 }, content: [] },
+        { type: "user", time: { created: startTime + 10000 } },
       ],
     });
 
-    const hooks = await EverynotifyPlugin(mockInput);
-
-    // Trigger event hook
-    await hooks.event({
-      event: {
-        type: "session.idle",
-        properties: { sessionID: "test-session-elapsed" },
-      },
+    await mockInput.emit({
+      type: "session.execution.succeeded",
+      data: { sessionID: "test-session-elapsed" },
     });
-
-    // Wait for async dispatch
-    await new Promise((resolve) => setTimeout(resolve, 100));
 
     // Verify dispatch occurred
     expect(mockPushoverSend).toHaveBeenCalledTimes(1);
@@ -512,19 +424,11 @@ describe("EverynotifyPlugin Integration", () => {
       }),
     );
 
-    const mockInput = createMockPluginInput();
-    mockInput.directory = projectTempDir;
-
-    const hooks = await EverynotifyPlugin(mockInput);
-
-    await hooks.event({
-      event: {
-        type: "session.idle",
-        properties: { sessionID: "test-session-project-name" },
-      },
+    const mockInput = createMockPluginInput({ directory: projectTempDir });
+    await mockInput.emit({
+      type: "session.execution.succeeded",
+      data: { sessionID: "test-session-project-name" },
     });
-
-    await new Promise((resolve) => setTimeout(resolve, 100));
 
     expect(mockPushoverSend).toHaveBeenCalledTimes(1);
 
@@ -538,26 +442,10 @@ describe("EverynotifyPlugin Integration", () => {
   test("delay: 0 config sends events immediately without queuing", async () => {
     const mockInput = createMockPluginInput();
 
-    const hooks = await EverynotifyPlugin(mockInput);
-
-    await hooks.event({
-      event: {
-        type: "session.idle",
-        properties: { sessionID: "test-session-nodelay-1" },
-      },
-    });
-
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(mockPushoverSend).toHaveBeenCalledTimes(1);
-
-    await hooks.event({
-      event: {
-        type: "session.idle",
-        properties: { sessionID: "test-session-nodelay-2" },
-      },
-    });
-
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await mockInput.emit(
+      { type: "session.execution.succeeded", data: { sessionID: "test-session-nodelay-1" } },
+      { type: "session.execution.succeeded", data: { sessionID: "test-session-nodelay-2" } },
+    );
     expect(mockPushoverSend).toHaveBeenCalledTimes(2);
   });
 });
